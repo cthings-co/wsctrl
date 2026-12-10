@@ -3,7 +3,7 @@ name: wsctrl CI
 on:
   push:
     branches: [ main ]
-    tags: ['*']
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -17,7 +17,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v6
         with:
           submodules: recursive
 
@@ -29,11 +29,12 @@ jobs:
       - name: Install libs, pkg-config and pipx
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcairo2-dev libgirepository-2.0-dev libsystemd-dev pkg-config pipx
+          sudo apt-get install -y libcairo2-dev libgirepository-2.0-dev libsystemd-dev pkg-config dbus-daemon pipx
 
       - name: Install Poetry and Twine
         run:  |
-          pipx install poetry twine
+          pipx install poetry
+          pipx install twine
 
       - name: Configure Poetry
         run: poetry config virtualenvs.create true
@@ -41,11 +42,14 @@ jobs:
       - name: Install dependencies
         run: poetry install --no-root --no-interaction --sync
 
+      - name: Test gateway sessions
+        run: dbus-run-session -- poetry run python -m unittest discover -s tests -v
+
       - name: Build with Poetry
         run: poetry build
 
       - name: Upload dist artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: dist-folder
           path: dist/
@@ -54,14 +58,23 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         id: tag_check
         run: |
-          if [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "IS_VERSION=true" >> $GITHUB_ENV
+          set -eu
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          sources=(dist/*.tar.gz)
+          [[ ${#wheels[@]} == 1 && ${#sources[@]} == 1 ]]
+          version=$(python -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["project"]["version"])' pyproject.toml)
+          [[ "$GITHUB_REF_NAME" == "v$version" && "${wheels[0]}" == *-"$version"-*.whl && "${sources[0]}" == *-"$version".tar.gz ]]
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "IS_VERSION=true" >> "$GITHUB_ENV"
+          elif [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+rc[0-9]+$ ]]; then
+            echo "IS_VERSION=false" >> "$GITHUB_ENV"
           else
-            echo "IS_VERSION=false" >> $GITHUB_ENV
+            exit 1
           fi
 
       - name: Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         if: env.IS_VERSION == 'true'
         with:
          prerelease: false
@@ -70,7 +83,7 @@ jobs:
            dist/*.tar.gz
 
       - name: Prerelease
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         if: env.IS_VERSION == 'false'
         with:
          prerelease: true
@@ -80,10 +93,14 @@ jobs:
 
       - name: Publish to PyPI
         if: env.IS_VERSION == 'true'
-        run: |
-          poetry run twine upload -u __token__ -p ${{ secrets.PYPI_PROD }} dist/*
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_PROD }}
+        run: twine upload dist/*
 
       - name: Publish to test PyPI
         if: env.IS_VERSION == 'false'
-        run: |
-          poetry run twine upload -u __token__ -p ${{ secrets.PYPI_DEV }} --repository testpypi dist/*
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_DEV }}
+        run: twine upload --repository testpypi dist/*
