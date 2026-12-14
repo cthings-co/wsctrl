@@ -6,18 +6,23 @@ from __future__ import annotations
 
 import logging
 import threading
-from concurrent.futures import Future
 from dataclasses import dataclass
-from weakref import WeakSet
 
-from gi.repository import GLib
-from wirepas_gateway.dbus.dbus_client import BusClient
 from wirepas_mesh_messaging import GatewayResultCode
 
 from wsctrl.exceptions import SinkCtrlNoComms
+from wsctrl.gateway import Gateway
 from wsctrl.receive_queue import ReceiveQueue
 
-logger = logging.getLogger(__name__)
+# The Wirepas group range divides the two ranges of individual node addresses.
+GROUP_ADDRESS_MIN = 0x80000000
+GROUP_ADDRESS_MAX = 0x80FFFFFF
+MAX_UNICAST_ADDRESS = 0xFFFFFFFD
+
+
+def _is_unicast(address):
+    return (address is not None and 0 < address <= MAX_UNICAST_ADDRESS
+            and not GROUP_ADDRESS_MIN <= address <= GROUP_ADDRESS_MAX)
 
 
 class Nbor():
@@ -87,72 +92,13 @@ class WirepasResponse:
     payload: bytes
 
 
-class _Gateway(BusClient):
-    """Own the D-Bus subscription and deliver each signal to its subscribers."""
-    _instance = None
-    _lock = threading.Lock()
+class SinkController:
+    """One filtered session on the process-wide Wirepas receiver.
 
-    def __init__(self):
-        self.clients = WeakSet()
-        self._clients_lock = threading.Lock()
-        super().__init__(c_extension=False)
+    Override event hooks only with short, thread-safe handlers. They run on
+    the shared GLib thread. Use close() to detach without stopping the radio.
+    """
 
-    @classmethod
-    def connect(cls, client):
-        with cls._lock:
-            if cls._instance is None:
-                ready = Future()
-
-                def receive():
-                    context = GLib.MainContext.new()
-                    context.push_thread_default()
-                    try:
-                        gateway = cls()
-                        loop = GLib.MainLoop.new(context, False)
-                        ready.set_result(gateway)
-                        loop.run()
-                    except Exception as error:
-                        if not ready.done():
-                            ready.set_exception(error)
-                        else:
-                            logger.exception("Sink receiver stopped")
-                    finally:
-                        context.pop_thread_default()
-
-                threading.Thread(target=receive, name="wsctrl-dbus", daemon=True).start()
-                cls._instance = ready.result()
-            gateway = cls._instance
-        client.bus = gateway.bus
-        client.sink_manager = gateway.sink_manager
-        with gateway._clients_lock:
-            gateway.clients.add(client)
-
-    def on_data_received(self, *args, **kwargs):
-        self._dispatch("on_data_received", *args, **kwargs)
-
-    def on_sink_connected(self, name):
-        self._dispatch("on_sink_connected", name)
-
-    def on_sink_disconnected(self, name):
-        self._dispatch("on_sink_disconnected", name)
-
-    def on_stack_started(self, name):
-        self._dispatch("on_stack_started", name)
-
-    def on_stack_stopped(self, name):
-        self._dispatch("on_stack_stopped", name)
-
-    def _dispatch(self, event, *args, **kwargs):
-        with self._clients_lock:
-            clients = tuple(self.clients)
-        for client in clients:
-            try:
-                getattr(client, event)(*args, **kwargs)
-            except Exception:
-                logger.exception("Sink client failed to handle %s", event)
-
-
-class SinkController(BusClient):
     MAX_HOP_LIMIT = 15
     DEFAULT_QOS = 0
     DEFAULT_DELAY_MS = 0
@@ -168,61 +114,113 @@ class SinkController(BusClient):
         self._src_ep = ep_src
         self._dst_ep = ep_dst
         self._nbors = []
-        self._pm = pm   # Promiscous Mode
+        self._pm = pm
         self._sink_id_set = {sink_ids} if isinstance(sink_ids, str) else set(sink_ids)
 
         self.ignore_ep_filter = set(ignored_ep_filter or ())
         self._responses = ReceiveQueue()
-        self.loop = GLib.MainLoop()
-        self.c_extension_thread = None
-        _Gateway.connect(self)
+        self._closed = threading.Event()
+        Gateway.attach(self)
 
-    def _get_sink(self, sink_id):
-        """Helper function to retrieve a sink by ID efficiently."""
-        for sink in self.sink_manager.get_sinks():
-            if sink.sink_id == sink_id:
-                return sink
-        return None
+    @property
+    def bus(self):
+        return self._gateway.bus
 
-    def _available_sinks(self):
-        sinks = [sink for sink in self.sink_manager.get_sinks() if sink.sink_id in self._sink_id_set]
-        if not sinks:
+    @property
+    def sink_manager(self):
+        return self._gateway.sink_manager
+
+    @property
+    def dropped(self):
+        """Number of responses discarded because this session's queue was full."""
+        return self._responses.dropped
+
+    def _receiver_stopped(self):
+        self._closed.set()
+        self._responses.close()
+
+    def close(self):
+        """Detach this controller. Other controllers and physical sinks stay active."""
+        self._receiver_stopped()
+        self._gateway.detach(self)
+
+    def stop_dbus_client(self):
+        self.close()
+
+    def run(self):
+        """Wait for this session to close, preserving the BusClient lifecycle hooks."""
+        self.on_start_client()
+        try:
+            self._closed.wait()
+        except KeyboardInterrupt:
+            self.close()
+        finally:
+            self.on_stop_client()
+
+    def on_start_client(self):
+        pass
+
+    def on_stop_client(self):
+        pass
+
+    def on_sink_connected(self, name):
+        pass
+
+    def on_sink_disconnected(self, name):
+        pass
+
+    def on_stack_started(self, name):
+        pass
+
+    def on_stack_stopped(self, name):
+        pass
+
+    def _available_sinks(self, *, required=True):
+        if self._closed.is_set():
+            raise SinkCtrlNoComms("Sink receiver closed")
+        try:
+            sinks = [sink for sink in self.sink_manager.get_sinks() if sink.sink_id in self._sink_id_set]
+        except Exception as error:
+            raise SinkCtrlNoComms(f"Cannot list sinks: {error}") from error
+        if required and not sinks:
             raise SinkCtrlNoComms("No selected sink is available")
         return sinks
 
     def _set_started(self, started):
-        for sink in self._available_sinks():
-            result = sink.write_config({"started": started})
-            if result != GatewayResultCode.GW_RES_OK:
-                raise SinkCtrlNoComms(f"Sink {sink.sink_id} rejected stack state change: {result}")
-
-    def _send(self, payload_coded):
-        for sink in self._available_sinks():
-            result = sink.send_data(
-                self._dst_addr, self._src_ep, self._dst_ep, self._qos,
-                self._initial_delay_ms, payload_coded, self._is_unack_csma_ca,
-                self._hop_limit,
-            )
-            if result != GatewayResultCode.GW_RES_OK:
-                raise SinkCtrlNoComms(f"Sink {sink.sink_id} rejected send: {result}")
+        failures = []
+        for sink in self._available_sinks(required=started):
+            try:
+                result = sink.write_config({"started": started})
+            except Exception as error:
+                failures.append(f"{sink.sink_id}: {error}")
+            else:
+                if result != GatewayResultCode.GW_RES_OK:
+                    failures.append(f"{sink.sink_id}: {result}")
+        if failures:
+            action = "start" if started else "stop"
+            raise SinkCtrlNoComms(f"Failed to {action} sinks: " + "; ".join(failures))
 
     def initialize_sink(self):
-        try:
-            self._set_started(True)
-        except Exception as e:
-            raise SinkCtrlNoComms(f"Bus error: {e}") from e
+        """Start all available selected sinks. Require at least one."""
+        self._set_started(True)
 
     def deinitialize_sink(self):
-        try:
-            self._set_started(False)
-        except Exception as e:
-            raise SinkCtrlNoComms(f"Bus error: {e}") from e
+        """Stop all available selected sinks, then report any failures."""
+        self._set_started(False)
 
     def send(self, payload_coded):
-        try:
-            self._send(payload_coded)
-        except Exception as e:
-            raise SinkCtrlNoComms(f"Bus error: {e}") from e
+        """Send via selected sinks. Stop at the first rejection or bus error."""
+        for sink in self._available_sinks():
+            try:
+                result = sink.send_data(
+                    self._dst_addr, self._src_ep, self._dst_ep, self._qos,
+                    self._initial_delay_ms, payload_coded, self._is_unack_csma_ca,
+                    self._hop_limit,
+                )
+            except Exception as error:
+                raise SinkCtrlNoComms(f"Cannot send via {sink.sink_id}: {error}") from error
+            if result != GatewayResultCode.GW_RES_OK:
+                raise SinkCtrlNoComms(f"Sink {sink.sink_id} rejected send: {result}")
 
     def on_data_received(
         self,
@@ -237,14 +235,12 @@ class SinkController(BusClient):
         hop_count,
         data,
     ):
-        if sink_id not in self._sink_id_set or dst_ep in self.ignore_ep_filter:
+        if sink_id not in self._sink_id_set or (self.ignore_ep_filter and dst_ep in self.ignore_ep_filter):
             return
         if not self._pm:
             if src_ep != self.dst_ep or dst_ep != self.src_ep:
                 return
-            unicast = self._dst_addr is not None and (
-                0 < self._dst_addr <= 0x7fffffff or 0x81000000 <= self._dst_addr <= 0xfffffffd)
-            if unicast and src != self._dst_addr:
+            if _is_unicast(self._dst_addr) and src != self._dst_addr:
                 return
         self._responses.put(WirepasResponse(dst, src, src_ep, dst_ep, travel_time, qos,
                                            hop_count, bytes(data)))
@@ -276,10 +272,8 @@ class SinkController(BusClient):
         self._dst_ep = value
 
     @property
-    def mtu(self) -> int:
-        for sink_id in self._sink_id_set:
-            sink = self._get_sink(sink_id)
-            if sink:
-                config, _ = sink.read_config()
-                return config["max_mtu"]
+    def mtu(self) -> int | None:
+        for sink in self._available_sinks(required=False):
+            config, _ = sink.read_config()
+            return config["max_mtu"]
         return None

@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bounded mailbox shared by gateway callbacks and a client's event loop."""
 import asyncio
+import logging
 from collections import deque
 from threading import Condition
+
+from wsctrl.exceptions import SinkCtrlNoComms
+
+logger = logging.getLogger(__name__)
 
 
 class ReceiveQueue:
@@ -13,6 +18,7 @@ class ReceiveQueue:
         self._condition = Condition()
         self._waiters = set()
         self._dropped = 0
+        self._closed = False
 
     @property
     def dropped(self):
@@ -24,12 +30,30 @@ class ReceiveQueue:
             return not self._items
 
     def put(self, item):
+        warn = False
         with self._condition:
+            if self._closed:
+                return
             if len(self._items) == self._items.maxlen:
                 self._dropped += 1
+                warn = self._dropped == 1
             self._items.append(item)
             self._condition.notify()
             waiters, self._waiters = self._waiters, set()
+        self._notify(waiters)
+        if warn:
+            logger.warning("Sink receive queue full, dropping oldest response (capacity %d)",
+                           self._items.maxlen)
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self._items.clear()
+            self._condition.notify_all()
+            waiters, self._waiters = self._waiters, set()
+        self._notify(waiters)
+
+    def _notify(self, waiters):
         for waiter in waiters:
             loop = waiter.get_loop()
             try:
@@ -45,12 +69,16 @@ class ReceiveQueue:
 
     def get(self):
         with self._condition:
-            self._condition.wait_for(lambda: bool(self._items))
+            self._condition.wait_for(lambda: self._closed or self._items)
+            if self._closed:
+                raise SinkCtrlNoComms("Sink receiver closed")
             return self._items.popleft()
 
     async def async_get(self):
         while True:
             with self._condition:
+                if self._closed:
+                    raise SinkCtrlNoComms("Sink receiver closed")
                 if self._items:
                     return self._items.popleft()
                 waiter = asyncio.get_running_loop().create_future()
