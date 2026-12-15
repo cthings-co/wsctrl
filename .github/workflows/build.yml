@@ -17,7 +17,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v6
         with:
           submodules: recursive
 
@@ -29,11 +29,12 @@ jobs:
       - name: Install libs, pkg-config and pipx
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcairo2-dev libgirepository-2.0-dev libsystemd-dev pkg-config pipx
+          sudo apt-get install -y libcairo2-dev libgirepository-2.0-dev libsystemd-dev pkg-config dbus-daemon pipx
 
       - name: Install Poetry and Twine
         run:  |
-          pipx install poetry twine
+          pipx install poetry
+          pipx install twine
 
       - name: Configure Poetry
         run: poetry config virtualenvs.create true
@@ -41,11 +42,15 @@ jobs:
       - name: Install dependencies
         run: poetry install --no-root --no-interaction --sync
 
+      - name: Test gateway sessions
+        timeout-minutes: 2
+        run: poetry run python -m unittest discover -s tests -v
+
       - name: Build with Poetry
         run: poetry build
 
       - name: Upload dist artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: dist-folder
           path: dist/
